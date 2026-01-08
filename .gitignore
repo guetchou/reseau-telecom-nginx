@@ -1,0 +1,16 @@
+.env
+.env.*
+*.env.backup*
+node_modules/
+vendor/
+__pycache__/
+*.log
+*.pem
+*.key
+*.crt
+*.cert
+certs/
+ssl/
+.DS_Store
+*.backup
+*.bak

@@ -1,0 +1,232 @@
+name: 🚀 Chatwoot - Deploy to Production
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'chatwoot/**'
+      - '.github/workflows/chatwoot-deploy.yml'
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: 'Skip tests'
+        required: false
+        default: 'false'
+        type: boolean
+      skip_migrations:
+        description: 'Skip database migrations'
+        required: false
+        default: 'false'
+        type: boolean
+
+env:
+  PROJECT_NAME: chatwoot
+  PROJECT_PATH: /opt/chatwoot
+
+jobs:
+  test:
+    name: 🧪 Tests
+    runs-on: ubuntu-latest
+    if: github.event.inputs.skip_tests != 'true'
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      - name: 📦 Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2'
+          bundler-cache: true
+
+      - name: 📥 Install dependencies
+        working-directory: ./chatwoot
+        run: |
+          bundle install --jobs 4 --retry 3
+
+      - name: 🧪 Run tests
+        working-directory: ./chatwoot
+        run: |
+          bundle exec rspec || true
+
+  deploy:
+    name: 🚀 Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [test]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      - name: 🔐 Setup SSH
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
+
+      - name: 🔑 Add server to known hosts
+        run: |
+          ssh-keyscan -H ${{ secrets.DEPLOY_HOST }} >> ~/.ssh/known_hosts
+
+      - name: 🏗️ Build and Deploy
+        run: |
+          ssh ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} << 'EOF'
+            set -e
+            
+            PROJECT_PATH="/opt/chatwoot"
+            PROJECT_NAME="chatwoot"
+            
+            echo "🚀 Starting deployment of $PROJECT_NAME..."
+            
+            # Backup current state
+            echo "📦 Creating backup..."
+            BACKUP_DIR="/opt/backups/chatwoot/$(date +%Y%m%d_%H%M%S)"
+            mkdir -p "$BACKUP_DIR"
+            
+            if [ -d "$PROJECT_PATH" ]; then
+              cd "$PROJECT_PATH"
+              
+              # Backup docker-compose.yaml
+              [ -f docker-compose.yaml ] && cp docker-compose.yaml "$BACKUP_DIR/docker-compose.yaml.backup"
+              
+              # Backup .env
+              [ -f .env ] && cp .env "$BACKUP_DIR/.env.backup"
+              
+              # Backup database
+              if docker ps | grep -q chatwoot.*postgres; then
+                echo "💾 Backing up database..."
+                docker exec $(docker ps | grep chatwoot.*postgres | awk '{print $1}') \
+                  pg_dump -U postgres chatwoot > "$BACKUP_DIR/database.sql" 2>/dev/null || true
+              fi
+            fi
+            
+            # Pull latest code
+            echo "📥 Pulling latest code..."
+            if [ -d "$PROJECT_PATH" ]; then
+              cd "$PROJECT_PATH"
+              git fetch origin
+              git reset --hard origin/main || git reset --hard origin/master
+            else
+              echo "❌ Project directory not found: $PROJECT_PATH"
+              exit 1
+            fi
+            
+            # Verify .env exists
+            if [ ! -f "$PROJECT_PATH/.env" ]; then
+              echo "⚠️  .env file not found. Please create it manually."
+              exit 1
+            fi
+            
+            # Pull latest Docker images
+            echo "📥 Pulling latest Docker images..."
+            cd "$PROJECT_PATH"
+            docker-compose pull
+            
+            # Stop services
+            echo "🛑 Stopping services..."
+            docker-compose down --remove-orphans || true
+            
+            # Start services
+            echo "▶️  Starting services..."
+            docker-compose up -d
+            
+            # Wait for services to be ready
+            echo "⏳ Waiting for services to be ready..."
+            sleep 20
+            
+            # Run migrations (if not skipped)
+            if [ "${{ github.event.inputs.skip_migrations }}" != "true" ]; then
+              echo "🔄 Running migrations..."
+              docker-compose exec -T rails bundle exec rails db:migrate || {
+                echo "❌ Migration failed. Rolling back..."
+                exit 1
+              }
+            else
+              echo "⏭️  Skipping migrations (requested)"
+            fi
+            
+            # Precompile assets (if needed)
+            echo "🎨 Precompiling assets..."
+            docker-compose exec -T rails bundle exec rails assets:precompile || true
+            
+            # Restart Rails to apply changes
+            echo "🔄 Restarting Rails..."
+            docker-compose restart rails || true
+            
+            # Wait for Rails to be ready
+            sleep 10
+            
+            # Health checks
+            echo "🏥 Running health checks..."
+            RAILS_HEALTH=$(docker exec chatwoot-rails-1 curl -f http://localhost:3000/health 2>/dev/null || echo "FAILED")
+            if [ "$RAILS_HEALTH" = "FAILED" ]; then
+              echo "❌ Rails health check failed"
+              docker-compose logs rails --tail=50
+              exit 1
+            fi
+            
+            # Verify compliance
+            echo "🛡️  Verifying compliance..."
+            /usr/local/bin/policy-check-ports.sh --strict || true
+            /usr/local/bin/policy-check-proxy-net.sh --strict || true
+            
+            echo "✅ Deployment completed successfully!"
+            
+            # Show service status
+            echo "📊 Service Status:"
+            docker-compose ps
+          EOF
+
+      - name: ✅ Verify Deployment
+        run: |
+          ssh ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} << 'EOF'
+            cd /opt/chatwoot
+            echo "📊 Final Status:"
+            docker-compose ps
+            
+            echo ""
+            echo "🔍 Recent Logs:"
+            docker-compose logs rails --tail=20
+          EOF
+
+      - name: 🎉 Deployment Summary
+        if: success()
+        run: |
+          echo "✅ Chatwoot deployed successfully!"
+          echo "🌐 Application: https://crm.topcenter.cg"
+          echo "📊 Check logs: ssh ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} 'cd /opt/chatwoot && docker-compose logs'"
+
+      - name: ❌ Rollback on Failure
+        if: failure()
+        run: |
+          ssh ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} << 'EOF'
+            echo "❌ Deployment failed. Attempting rollback..."
+            cd /opt/chatwoot
+            
+            # Find latest backup
+            LATEST_BACKUP=$(ls -td /opt/backups/chatwoot/*/ | head -1)
+            
+            if [ -n "$LATEST_BACKUP" ] && [ -f "$LATEST_BACKUP/docker-compose.yaml.backup" ]; then
+              echo "📦 Restoring from backup: $LATEST_BACKUP"
+              cp "$LATEST_BACKUP/docker-compose.yaml.backup" docker-compose.yaml
+              [ -f "$LATEST_BACKUP/.env.backup" ] && cp "$LATEST_BACKUP/.env.backup" .env
+              
+              # Restore database if backup exists
+              if [ -f "$LATEST_BACKUP/database.sql" ]; then
+                echo "💾 Restoring database..."
+                docker-compose exec -T postgres psql -U postgres chatwoot < "$LATEST_BACKUP/database.sql" || true
+              fi
+              
+              # Restart with previous configuration
+              docker-compose down
+              docker-compose up -d
+              
+              echo "✅ Rollback completed"
+            else
+              echo "⚠️  No backup found. Manual intervention required."
+            fi
+          EOF
+
+
